@@ -17,7 +17,7 @@ test("media intents", () => {
   for (const c of ["включи музыку", "включи песню кукушка", "включи кино группа крови", "можешь включить музыку", "поставь мою любимую песню"]) assert.equal(mediaIntent(c, player)?.type, "exit", c);
   assert.equal(STATIONS[mediaIntent("включи радио джаз", player).index].name, "Релакс ФМ Джаз");
   assert.equal(mediaIntent("алиса не нашла песню", player).type, "radio");
-  assert.equal(mediaIntent("включи радио", {}).type, "exit");
+  assert.equal(mediaIntent("включи радио", {}).type, "no_player");
   assert.equal(mediaIntent("дальше", { ...player, radio: STATIONS.length - 1 }).index, 0);
   assert.deepEqual(mediaIntent("включи подкаст про историю", player), { type: "podcast", topic: "историю" });
   for (const c of ["напомни кто написал войну и мир", "что такое радио", "как поставить таймер", "расскажи про музыку", "дальше", "кто изобрел будильник", "не включай музыку"]) assert.equal(mediaIntent(c, player), null, c);
@@ -138,4 +138,30 @@ test("Serper key is trimmed, slow search is used, status is reported safely", as
   await call("какой сейчас курс доллара");
   assert.match(sent, /свежих данных сейчас нет/);
   assert.equal((await health()).lastSearch, "http_403");
+});
+
+test("launch never waits for Gemini", async t => {
+  let calls = 0;
+  t.mock.method(global, "fetch", async () => { calls++; throw new Error("must not be called"); });
+  const launch = command => handler({ method: "POST", body: { session: { new: true }, request: { command, original_utterance: "запусти навык чипсик собака", type: "SimpleUtterance" }, state: { session: {} } } },
+    { status() { return this; }, json: x => x });
+  for (const c of ["", "запусти навык чипсик собака"]) assert.match((await launch(c)).response.text, /^Привет, я Чипсик/);
+  assert.equal((await launch("ping")).response.text, "pong");
+  assert.equal(calls, 0);
+});
+
+test("after a timeout the question can be repeated by saying ещё раз", async t => {
+  for (const fn of ["info", "warn"]) t.mock.method(console, fn, () => {});
+  let sent, stalled = true;
+  t.mock.method(global, "fetch", (url, o) => {
+    sent = JSON.parse(o.body).contents.at(-1).parts[0].text;
+    return stalled ? new Promise((_, no) => o.signal.addEventListener("abort", () => no(o.signal.reason))) : Promise.resolve(sse("Готово."));
+  });
+  const first = await call("почему трава зеленая");
+  assert.equal(first.session_state.pending, "почему трава зеленая");
+  stalled = false;
+  const second = await call("ещё раз", { state: first.session_state });
+  assert.equal(sent, "почему трава зеленая");
+  assert.equal(second.response.text, "Готово.");
+  assert.equal(second.session_state.pending, undefined);
 });

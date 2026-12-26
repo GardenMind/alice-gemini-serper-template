@@ -54,7 +54,7 @@ test('weather local midnight, fallback and media intent',async t=>{
  assert.match((await call('погода завтра')).response.text,/Не удалось/);
 });
 
-for(const [name,first,re] of [['partial','Готовое предложение. Обрыв',/^Готовое предложение\.$/],['nothing',null,/Не успел/]]) test('deadline '+name,async t=>{
+for(const [name,first,re] of [['partial','Готовое предложение. Обрыв',/^Готовое предложение\.$/],['nothing',null,/Не успел додумать/]]) test('deadline '+name,async t=>{
  t.mock.method(global,'fetch',async(url,{signal})=>{
    const body=new ReadableStream({start(c){
      if(first) c.enqueue(new TextEncoder().encode('data: '+JSON.stringify({candidates:[{content:{parts:[{text:first}]}}]})+'\n\n'));
@@ -68,5 +68,5 @@ for(const [name,first,re] of [['partial','Готовое предложение.
 });
 test('no response headers before deadline',async t=>{
  t.mock.method(global,'fetch',(url,{signal})=>new Promise((_,no)=>signal.addEventListener('abort',()=>no(signal.reason))));
- assert.match((await call('расскажи про марс')).response.text,/Не успел/);
+ assert.match((await call('расскажи про марс')).response.text,/Не успел додумать/);
 });

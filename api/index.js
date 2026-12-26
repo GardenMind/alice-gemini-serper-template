@@ -426,7 +426,7 @@ function errorForUser(error) {
     case "GEMINI_BLOCKED":
       return "Я не смог обработать этот запрос. Попробуй спросить иначе.";
     case "TIME_BUDGET_EXHAUSTED":
-      return "Не успел подготовить ответ. Спроси ещё раз.";
+      return "Не успел додумать. Скажи «ещё раз», и я отвечу.";
     default:
       return "Не получилось получить ответ от нейросети. Попробуй ещё раз чуть позже.";
   }
@@ -436,7 +436,7 @@ export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
       ok: true,
-      version: "1.1.2",
+      version: "1.1.3",
       search: Boolean(process.env.SERPER_API_KEY?.trim()),
       lastSearch,
       service: "alice-gemini-serper",
@@ -457,8 +457,13 @@ export default async function handler(req, res) {
     if (body.request.type === "AudioPlayer.PlaybackFailed") console.warn("Playback failed");
     return res.status(200).json({ version: "1.0", response: { end_session: false }, session_state: body?.state?.session || {} });
   }
-  const text = String(body?.request?.command || body?.request?.original_utterance || "").trim();
   const state = body?.state?.session || {};
+  // On launch Alice sends an empty command; the launch phrase itself must not reach Gemini.
+  let text = String(body?.request?.command || "").trim()
+    .replace(/^(?:алиса[, ]+)?(?:запусти|открой|включи|вызови)(?: мне)? (?:навык|диалог|игру) чипсик(?:а)?(?: собак[аеиу])?[,. ]*/iu, "").trim();
+  if (text.toLowerCase() === "ping") return res.status(200).json(aliceResponse("pong"));
+  const retry = typeof state.pending === "string" && /^(?:еще раз|ещё раз|повтори|попробуй еще раз|попробуй ещё раз|ответь|да|давай|ну что|ну)$/iu.test(text);
+  if (retry) text = state.pending.slice(0, 200);
   const sessionId = String(body?.session?.session_id || "").slice(0, 100);
   const oldHistory = recentSessions.get(sessionId) || safeHistory(state.history);
   const hasPlayer = Boolean(body?.meta?.interfaces?.audio_player);
@@ -483,6 +488,7 @@ export default async function handler(req, res) {
   if (media) {
     console.info("Media", media.type);
     if (media.type === "timer") return send(aliceResponse("Это умеет сама Алиса. Я выхожу, повтори ей просьбу.", true));
+    if (media.type === "no_player") return send(aliceResponse("На этом устройстве я не могу включить радио или подкаст. Спроси что-нибудь другое.", false, oldHistory));
     if (media.type === "exit") {
       const result = aliceResponse("Хорошо", true);
       result.response.tts = "sil <[100]>";
@@ -538,7 +544,12 @@ export default async function handler(req, res) {
     return send(answered(answer));
   } catch (error) {
     console.warn("Alice webhook returned a fallback response");
-    return res.status(200).json(aliceResponse(errorForUser(error), false, oldHistory));
+    const result = aliceResponse(errorForUser(error), false, oldHistory);
+    if (error?.message === "TIME_BUDGET_EXHAUSTED") {
+      result.session_state.pending = text.slice(0, 100);
+      result.session_state.history = packHistory(oldHistory.slice(-2));
+    }
+    return res.status(200).json(result);
   }
 }
 
