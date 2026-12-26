@@ -49,6 +49,92 @@ function isSearchIntent(text) {
   return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные/i.test(text);
 }
 
+function mediaExit(command) {
+  const request = command.replace(/^(?:(?:алиса|чипсик|пожалуйста|давай|можешь|можно|а теперь|теперь) )+/u, "");
+  if (!/^(?:включи(?:те|ть)?|запусти(?:те|ть)?|поставь(?:те)?|воспроизведи(?:те)?|вруби|включай|запускай|поставить|запустить) /u.test(request)) return false;
+  const before = request.split(/ (?:музыку|подкаст(?:ы|а)?)(?= |$)/u)[0];
+  return before !== request && !/(?:^| )(?:про|о|что|как|почему|зачем|когда|где|ли|не|вопрос|рассказ|видео|фильм|песню|ответ)(?: |$)/u.test(before);
+}
+
+function weatherIntent(command, previous) {
+  const followup = previous && /^(?:а )?(?:на )?(?:сейчас|сегодня|завтра)$/u.test(command);
+  if (!followup && !/(?:^| )(?:погод[ауые]|погодка|погодой|прогноз(?:а)?|температур[ауы]|дождь|снег|осадки|ветер|сколько градусов|что на улице|холодно ли|тепло ли)(?: |$)/u.test(command)) return null;
+  if (!followup && /^(?:что такое|объясни|почему|как работает|переведи|сочини|придумай|расскажи сказку|как измерить|какая песня) |(?:тела|духовк|кипения|плавления|рецепт|подкаст|музык|фильм|песн|воды|моря)/u.test(command)) return null;
+  const rest = command.replace(/зеленоградск(?:е|а|у)?(?: калининградской области)?|на улице|за окном|у нас|в городе/gu, " ");
+  if (/(?:^| )(?:в|во|для|по|под|из|около) [а-яa-z]|послезавтра|вчера|недел|месяц|выходны|понедельник|вторник|среду|четверг|пятниц|суббот|воскресень|утром|вечером|ночью|через |на \d/u.test(rest)
+    || (!command.includes("зеленоградск") && /калининград|москв|питер|зеленоград|лондон|сочи|петербург/u.test(command))) return "unsupported";
+  if (/(?:погода|прогноз погоды) [а-я]+$/u.test(rest.trim()) && !/ (?:сегодня|завтра|сейчас|будет|там|ожидается|днем|в|для|по|здесь|будет|снаружи)$/u.test(rest.trim())) return "unsupported";
+  return /(?:^| )завтра(?: |$)/u.test(command) ? "tomorrow" :
+    /(?:^| )сегодня(?: |$)|прогноз/u.test(command) && !command.includes("сейчас") ? "today" : "now";
+}
+
+const weatherURL = "https://api.open-meteo.com/v1/forecast?latitude=54.9601&longitude=20.4750" +
+  "&timezone=Europe%2FKaliningrad&forecast_days=2&current=temperature_2m,weather_code" +
+  "&daily=temperature_2m_min,temperature_2m_max,weather_code";
+const localDay = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Europe/Kaliningrad", year: "numeric", month: "2-digit", day: "2-digit"
+});
+
+function conditions(code) {
+  for (const [codes, phrase] of [
+    [[0], "ясно"], [[1], "в основном ясно"], [[2], "переменная облачность"], [[3], "пасмурно"],
+    [[45,48], "туман"], [[51,53,55], "морось"], [[56,57], "ледяная морось"],
+    [[61,63,65], "дождь"], [[66,67], "ледяной дождь"], [[71,73,75,77], "снег"],
+    [[80,81,82], "ливневый дождь"], [[85,86], "снегопад"], [[95], "гроза"], [[96,99], "гроза с градом"]
+  ]) if (codes.includes(code)) return phrase;
+  throw Error("WEATHER_CODE");
+}
+
+function degrees(value) {
+  if (!Number.isFinite(value) || Math.abs(value)>80) throw Error("WEATHER_TEMP");
+  const t = Math.round(value);
+  const n = Math.abs(t);
+  const unit = n%100 >= 11 && n%100 <= 14 ? "градусов" :
+    n%10 === 1 ? "градус" : [2,3,4].includes(n%10) ? "градуса" : "градусов";
+  return (t < 0 ? "минус " : "") + n + " " + unit;
+}
+
+async function weatherReply(period, history, timeout) {
+  if (period === "unsupported") return aliceResponse("Могу назвать погоду в Зеленоградске Калининградской области сейчас, сегодня или завтра.", false, history);
+  const reply = (speech, source = false) => {
+    const result = aliceResponse(speech, false, history);
+    result.session_state.weather = true;
+    if (source) {
+      result.response.tts = speech;
+      result.response.text += " Данные Open-Meteo (open-meteo.com).";
+    }
+    return result;
+  };
+  try {
+    const {response, data} = await fetchJson(weatherURL, {redirect:"error"}, timeout);
+    if (!response.ok) {
+      console.warn("Weather HTTP", response.status);
+      throw Error("WEATHER_HTTP");
+    }
+    const now = Date.now();
+    let speech;
+    if (period === "now") {
+      const current = data.current;
+      const age = now - Date.parse(current.time + ":00Z") + data.utc_offset_seconds * 1000;
+      if (!(age >= -60000 && age <= 5400000) || data.current_units?.temperature_2m !== "°C") throw Error("WEATHER_TIME");
+      speech = "Сейчас в Зеленоградске " + degrees(current.temperature_2m) + ", " + conditions(current.weather_code) + ".";
+    } else {
+      const tomorrow = period === "tomorrow";
+      const daily = data.daily;
+      const i = daily.time.indexOf(localDay.format(now + (tomorrow ? 86400000 : 0)));
+      const low = daily.temperature_2m_min[i], high = daily.temperature_2m_max[i];
+      if (i < 0 || low > high || data.daily_units?.temperature_2m_min !== "°C" || data.daily_units?.temperature_2m_max !== "°C") throw Error("WEATHER_DAY");
+      speech = (tomorrow ? "Завтра" : "Сегодня") + " в Зеленоградске " + conditions(daily.weather_code[i]) +
+        ". Минимум " + degrees(low) + ", максимум " + degrees(high) + ".";
+    }
+    console.info("Weather answer", period);
+    return reply(speech, true);
+  } catch {
+    console.warn("Weather unavailable");
+    return reply("Не удалось получить свежую погоду для Зеленоградска. Попробуй чуть позже.");
+  }
+}
+
 function safeHistory(history) {
   if (!Array.isArray(history)) return [];
   return history
@@ -251,6 +337,16 @@ export default async function handler(req, res) {
       oldHistory
     ));
   }
+
+  const command = text.toLowerCase().replace(/ё/g,"е").replace(/[^а-яa-z0-9]+/gu," ").trim();
+  if (mediaExit(command)) {
+    const result = aliceResponse("Хорошо", true);
+    result.response.tts = "sil <[100]>";
+    console.info("Media exit");
+    return res.status(200).json(result);
+  }
+  const period = weatherIntent(command, body?.state?.session?.weather === true);
+  if (period) return res.status(200).json(await weatherReply(period, oldHistory, Math.min(2600, remainingMs()-300)));
 
   try {
     let searchContext = "";
