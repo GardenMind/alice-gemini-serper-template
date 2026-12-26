@@ -1,0 +1,90 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import handler, { packHistory } from "../api/index.js";
+import { mediaIntent, STATIONS } from "../lib/media.js";
+import { newsTopic, parseTitles } from "../lib/news.js";
+
+process.env.GEMINI_API_KEY = "k";
+process.env.SERPER_API_KEY = "s";
+const call = (command, extra = {}) => handler(
+  { method: "POST", body: { request: { command, type: extra.type || "SimpleUtterance" }, session: { session_id: extra.id }, state: { session: extra.state || {} }, meta: { interfaces: extra.player ? { audio_player: {} } : {} } } },
+  { status(n) { assert.equal(n, 200); return this; }, json: x => x });
+const player = { hasPlayer: true };
+const sse = text => new Response("data: " + JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }) + "\n\n");
+
+test("media intents", () => {
+  for (const c of ["поставь таймер на 5 минут", "таймер на 10 минут", "разбуди меня в 7", "напомни мне завтра купить хлеб", "засеки 3 минуты"]) assert.equal(mediaIntent(c)?.type, "timer", c);
+  for (const c of ["включи музыку", "включи песню кукушка", "включи кино группа крови", "можешь включить музыку", "поставь мою любимую песню"]) assert.equal(mediaIntent(c, player)?.type, "exit", c);
+  assert.equal(STATIONS[mediaIntent("включи радио джаз", player).index].name, "Релакс ФМ Джаз");
+  assert.equal(mediaIntent("алиса не нашла песню", player).type, "radio");
+  assert.equal(mediaIntent("включи радио", {}).type, "exit");
+  assert.equal(mediaIntent("дальше", { ...player, radio: STATIONS.length - 1 }).index, 0);
+  assert.deepEqual(mediaIntent("включи подкаст про историю", player), { type: "podcast", topic: "историю" });
+  for (const c of ["напомни кто написал войну и мир", "что такое радио", "как поставить таймер", "расскажи про музыку", "дальше", "кто изобрел будильник", "не включай музыку"]) assert.equal(mediaIntent(c, player), null, c);
+});
+
+test("news topics and RSS parsing", () => {
+  for (const c of ["какие сегодня новости", "расскажи последние новости", "что нового в мире", "новости", "главные новости дня"]) assert.equal(newsTopic(c), "", c);
+  assert.equal(newsTopic("новости про футбол"), "футбол");
+  assert.equal(newsTopic("новости калининграда"), "калининграда");
+  assert.equal(newsTopic("расскажи подробнее про первую новость"), null);
+  assert.equal(newsTopic("почему небо голубое"), null);
+  assert.deepEqual(parseTitles("<title>Канал</title><item><title><![CDATA[А & Б]]></title></item><item><title>В &quot;Г&quot; &#1044;</title></item>"), ["А & Б", 'В "Г" Д']);
+});
+
+test("news reply is remembered and state fits 1 KB", async t => {
+  t.mock.method(console, "info", () => {});
+  const xml = "<item><title>" + "Очень длинный заголовок ".repeat(8) + "</title></item>";
+  t.mock.method(global, "fetch", async () => new Response(xml.repeat(3)));
+  const long = Array.from({ length: 8 }, (_, i) => ({ role: i % 2 ? "model" : "user", text: "ж".repeat(1000) }));
+  const r = await call("новости", { state: { history: long } });
+  assert.match(r.response.text, /^Очень длинный/);
+  assert.ok(Buffer.byteLength(JSON.stringify(r.session_state)) <= 1024);
+  assert.equal(r.session_state.history.at(-1).role, "model");
+  assert.deepEqual(packHistory([]), []);
+});
+
+test("Gemini receives earlier turns, also from state alone", async t => {
+  t.mock.method(console, "info", () => {});
+  let sent;
+  t.mock.method(global, "fetch", async (url, o) => { sent = JSON.parse(o.body); return sse("Ответ."); });
+  const first = await call("кто такой гагарин", { id: "a" });
+  await call("а где он родился", { id: "a" });
+  assert.deepEqual(sent.contents.map(c => c.parts[0].text), ["кто такой гагарин", "Ответ.", "а где он родился"]);
+  await call("а где он родился", { id: "other-instance", state: first.session_state });
+  assert.equal(sent.contents.length, 3);
+});
+
+test("search falls back to news when Serper fails", async t => {
+  for (const fn of ["info", "warn"]) t.mock.method(console, fn, () => {});
+  let sent;
+  t.mock.method(global, "fetch", async (url, o) => {
+    if (url.includes("serper")) return new Response("{}", { status: 403 });
+    if (url.includes("news.google")) return new Response("<item><title>Свежий факт</title></item>");
+    sent = JSON.parse(o.body); return sse("Готово.");
+  });
+  assert.equal((await call("найди кто выиграл матч")).response.text, "Готово.");
+  assert.match(sent.contents.at(-1).parts[0].text, /Свежий факт/);
+});
+
+test("playback, stop, player events, exit words and help", async t => {
+  t.mock.method(console, "info", () => {});
+  t.mock.method(global, "fetch", async () => Response.json({ results: [{ trackName: "Выпуск", collectionName: "Шоу", episodeUrl: "https://e.test/a.mp3", trackId: 1 }] }));
+  const radio = await call("включи радио", { player: true });
+  assert.equal(radio.response.directives.audio_player.action, "Play");
+  assert.equal(radio.response.should_listen, false);
+  assert.equal(radio.session_state.radio, 0);
+  const pod = await call("включи подкаст про историю", { player: true });
+  assert.equal(pod.response.directives.audio_player.item.stream.url, "https://e.test/a.mp3");
+  const stop = await call("стоп", { player: true });
+  assert.equal(stop.response.end_session, true);
+  assert.equal(stop.response.directives.audio_player.action, "Stop");
+  const event = await call("", { type: "AudioPlayer.PlaybackStarted", state: { radio: 2 } });
+  assert.equal(event.response.text, undefined);
+  assert.equal(event.session_state.radio, 2);
+  assert.equal((await call("хватит")).response.directives, undefined);
+  assert.match((await call("что ты умеешь")).response.text, /новости/);
+  const timer = await call("поставь таймер на 5 минут");
+  assert.equal(timer.response.end_session, true);
+  assert.match(timer.response.text, /Алиса/);
+});

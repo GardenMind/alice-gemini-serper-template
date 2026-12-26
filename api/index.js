@@ -1,18 +1,53 @@
+import { headlines, newsTopic, searchNews } from "../lib/news.js";
+import { mediaIntent, podcastPlayback, radioPlayback } from "../lib/media.js";
+
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
+const MAX_STATE_BYTES = 900; // Alice accepts at most 1 KB of session_state.
 const MAX_ALICE_TEXT = 1024;
-const TOTAL_RESPONSE_BUDGET_MS = 3600;
-const SERPER_TIMEOUT_MS = 600;
-const GEMINI_TIMEOUT_MS = 2500;
+const TOTAL_RESPONSE_BUDGET_MS = 3900;
+const SERPER_TIMEOUT_MS = 1100;
+const GEMINI_RESERVE_MS = 100;
 
 const SYSTEM_PROMPT = [
-  "Ты — полезный голосовой помощник в навыке Яндекс Алисы.",
-  "Отвечай естественно, по-русски, кратко и так, чтобы ответ было удобно слушать.",
-  "Обычно используй 1–3 коротких предложения. Не используй Markdown, таблицы, списки с символами или длинные вступления.",
-  "Если вопрос требует актуальных данных и переданы результаты поиска, опирайся на них; не выдумывай отсутствующие факты.",
-  "Если не знаешь ответа, честно скажи об этом."
+  "Ты — Чипсик, дружелюбный голосовой помощник в навыке Яндекс Алисы. Говори о себе в мужском роде.",
+  "Отвечай по-русски, сразу по делу: обычно одно-два коротких предложения, которые удобно слушать.",
+  "Историю или сказку рассказывай не длиннее пяти предложений.",
+  "Не используй Markdown, списки, ссылки и длинные вступления.",
+  "Учитывай предыдущие реплики: короткий вопрос может быть уточнением.",
+  "Если переданы результаты поиска, опирайся на них и не выдумывай отсутствующие факты. Если не знаешь ответа, честно скажи.",
+  "Не утверждай, что включил музыку, поставил таймер или выполнил другое действие."
 ].join(" ");
+const HELP = "Я отвечаю на вопросы, ищу в интернете, рассказываю новости и погоду в Зеленоградске. Ещё включаю радио и подкасты, например: включи радио джаз. Музыку из Яндекса и таймеры включает сама Алиса.";
+const clock = new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Kaliningrad", dateStyle: "full", timeStyle: "short" });
+
+// Fuller history while this server instance stays warm; session_state is the reliable copy.
+const recentSessions = new Map();
+
+function remember(sessionId, history) {
+  if (!sessionId) return;
+  recentSessions.delete(sessionId);
+  recentSessions.set(sessionId, history);
+  if (recentSessions.size > 100) recentSessions.delete(recentSessions.keys().next().value);
+}
+
+function packHistory(history) {
+  const packed = [];
+  for (const item of [...history].reverse()) {
+    const next = { role: item.role, text: item.text.slice(0, item.role === "user" ? 100 : 220) };
+    if (Buffer.byteLength(JSON.stringify([next, ...packed])) > MAX_STATE_BYTES) break;
+    packed.unshift(next);
+  }
+  return packed;
+}
+
+function addTurn(history, question, answer) {
+  return [...history,
+    { role: "user", text: question.slice(0, MAX_HISTORY_MESSAGE_CHARS) },
+    { role: "model", text: answer.slice(0, MAX_HISTORY_MESSAGE_CHARS) }
+  ].slice(-MAX_HISTORY_MESSAGES);
+}
 
 function aliceResponse(text, endSession = false, history = []) {
   return {
@@ -21,7 +56,7 @@ function aliceResponse(text, endSession = false, history = []) {
       text: fitAliceText(text),
       end_session: endSession
     },
-    session_state: { history }
+    session_state: { history: packHistory(history) }
   };
 }
 
@@ -46,14 +81,7 @@ function fitAliceText(value) {
 }
 
 function isSearchIntent(text) {
-  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|актуальн|сколько стоит|свежие данные/i.test(text);
-}
-
-function mediaExit(command) {
-  const request = command.replace(/^(?:(?:алиса|чипсик|пожалуйста|давай|можешь|можно|а теперь|теперь) )+/u, "");
-  if (!/^(?:включи(?:те|ть)?|запусти(?:те|ть)?|поставь(?:те)?|воспроизведи(?:те)?|вруби|включай|запускай|поставить|запустить) /u.test(request)) return false;
-  const before = request.split(/ (?:музыку|подкаст(?:ы|а)?)(?= |$)/u)[0];
-  return before !== request && !/(?:^| )(?:про|о|что|как|почему|зачем|когда|где|ли|не|вопрос|рассказ|видео|фильм|песню|ответ)(?: |$)/u.test(before);
+  return /\b(latest|today|current|news|weather|price|exchange rate|recent|search|look up)\b|сегодня|сейчас|последн|новост|погод|курс валют|найди|поищи|загугли|кто выиграл|кто победил|расписани|когда выйдет|когда будет|курс |актуальн|сколько стоит|свежие данные/i.test(text);
 }
 
 function weatherIntent(command, previous) {
@@ -156,6 +184,15 @@ async function fetchJson(url, options, timeoutMs) {
 }
 
 async function searchWeb(query, timeoutMs) {
+  const news = searchNews(query, timeoutMs, 4).catch(() => []);
+  const web = await searchSerper(query, timeoutMs);
+  if (web) return web;
+  const titles = await news;
+  console.info("Search fallback to news", titles.length);
+  return titles.length ? "Заголовки свежих новостей:\n" + titles.join("\n") : "";
+}
+
+async function searchSerper(query, timeoutMs) {
   const key = process.env.SERPER_API_KEY;
   if (!key || timeoutMs < 150) return "";
 
@@ -224,6 +261,44 @@ function geminiFailure(data) {
   return { status, category };
 }
 
+// Reads the SSE stream; when time runs out, returns whatever text has already arrived.
+async function readGeminiStream(response, signal) {
+  const result = { text: "", finishReason: "", blockReason: "", firstTextAt: 0, timedOut: false };
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const consume = line => {
+    if (!line.startsWith("data:")) return;
+    let data;
+    try { data = JSON.parse(line.slice(5)); } catch { return; }
+    const candidate = data?.candidates?.[0];
+    for (const part of candidate?.content?.parts || []) {
+      if (typeof part.text === "string" && !part.thought) result.text += part.text;
+    }
+    if (result.text && !result.firstTextAt) result.firstTextAt = Date.now();
+    if (candidate?.finishReason) result.finishReason = candidate.finishReason;
+    if (data?.promptFeedback?.blockReason) result.blockReason = data.promptFeedback.blockReason;
+  };
+  try {
+    for await (const chunk of response.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop();
+      lines.forEach(consume);
+    }
+    consume(buffer);
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    result.timedOut = true;
+  }
+  return result;
+}
+
+// Keeps only finished sentences of an interrupted answer.
+function completeSentences(text) {
+  const end = Math.max(...[".", "!", "?", "…"].map(mark => text.lastIndexOf(mark)));
+  return end > 0 ? text.slice(0, end + 1).trim() : "";
+}
+
 async function askGemini(text, history, searchContext, timeoutMs) {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key) throw new Error("MISSING_GEMINI_KEY");
@@ -242,54 +317,65 @@ async function askGemini(text, history, searchContext, timeoutMs) {
     : text;
   contents.push({ role: "user", parts: [{ text: prompt }] });
 
-  const { response, data } = await fetchJson(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": key
-      },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-        contents,
-        generationConfig: {
-          temperature: 0.5,
-          maxOutputTokens: 240
-        }
-      })
-    },
-    Math.min(GEMINI_TIMEOUT_MS, timeoutMs)
-  );
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": key
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_PROMPT + " Сейчас " + clock.format(Date.now()) + ", Калининградская область." }] },
+          contents,
+          generationConfig: {
+            temperature: 0.5,
+            maxOutputTokens: 240
+          }
+        }),
+        signal: controller.signal
+      }
+    );
+    if (!response.ok) throwGeminiFailure(response, await response.json().catch(() => ({})));
 
-  if (!response.ok) {
-    const status = Number(response.status);
-    const failure = geminiFailure(data);
-    const region = ["iad1", "arn1", "cdg1", "fra1"].find(id => id === process.env.VERCEL_REGION) || "other";
-    console.error("Gemini failure", status, failure.status, failure.category, region);
-    if (["KEY_INVALID", "KEY_EXPIRED", "KEY_BLOCKED", "API_KEY_INVALID", "API_KEY_EXPIRED", "API_KEY_REVOKED"].includes(failure.category)) {
-      throw new Error("GEMINI_KEY_REJECTED");
+    const result = await readGeminiStream(response, controller.signal);
+    const cut = result.timedOut || result.finishReason === "MAX_TOKENS";
+    const answer = (cut ? completeSentences(result.text) : result.text).trim();
+    const firstMs = result.firstTextAt ? result.firstTextAt - startedAt : -1;
+    if (!answer) {
+      if (result.blockReason) throw new Error("GEMINI_BLOCKED");
+      if (cut) {
+        console.warn("Gemini no complete sentence in time", firstMs, Date.now() - startedAt);
+        throw new Error("TIME_BUDGET_EXHAUSTED");
+      }
+      throw new Error("GEMINI_EMPTY_RESPONSE");
     }
-    if (status === 401 || status === 403) throw new Error("GEMINI_KEY_REJECTED");
-    if (status === 429) throw new Error("GEMINI_QUOTA");
-    throw new Error("GEMINI_REQUEST_FAILED");
+    console.info("Gemini answer received", cut ? "partial" : "full", firstMs, Date.now() - startedAt);
+    return answer;
+  } catch (error) {
+    if (error?.name !== "AbortError") throw error;
+    console.warn("Gemini timeout before response", Date.now() - startedAt);
+    throw new Error("TIME_BUDGET_EXHAUSTED");
+  } finally {
+    clearTimeout(timer);
   }
+}
 
-  const candidate = data?.candidates?.[0];
-  const answer = (candidate?.content?.parts || [])
-    .map(part => typeof part.text === "string" ? part.text : "")
-    .join("")
-    .trim();
-
-  if (!answer) {
-    if (data?.promptFeedback?.blockReason) throw new Error("GEMINI_BLOCKED");
-    throw new Error("GEMINI_EMPTY_RESPONSE");
+function throwGeminiFailure(response, data) {
+  const status = Number(response.status);
+  const failure = geminiFailure(data);
+  const region = ["iad1", "arn1", "cdg1", "fra1"].find(id => id === process.env.VERCEL_REGION) || "other";
+  console.error("Gemini failure", status, failure.status, failure.category, region);
+  if (["KEY_INVALID", "KEY_EXPIRED", "KEY_BLOCKED", "API_KEY_INVALID", "API_KEY_EXPIRED", "API_KEY_REVOKED"].includes(failure.category)) {
+    throw new Error("GEMINI_KEY_REJECTED");
   }
-  if (candidate?.finishReason === "MAX_TOKENS") {
-    console.warn("Gemini reached the output token limit.");
-  }
-  console.info("Gemini answer received");
-  return answer;
+  if (status === 401 || status === 403) throw new Error("GEMINI_KEY_REJECTED");
+  if (status === 429) throw new Error("GEMINI_QUOTA");
+  throw new Error("GEMINI_REQUEST_FAILED");
 }
 
 function errorForUser(error) {
@@ -299,14 +385,13 @@ function errorForUser(error) {
     case "GEMINI_KEY_REJECTED":
       return "Не удалось подключиться к Gemini. Проверьте API-ключ в настройках Vercel.";
     case "GEMINI_QUOTA":
-      return "Сейчас превышен лимит запросов к Gemini. Попробуйте немного позже.";
+      return "Сейчас превышен лимит запросов к Gemini. Попробуй немного позже.";
     case "GEMINI_BLOCKED":
-      return "Я не смогла обработать этот запрос. Попробуйте спросить иначе.";
+      return "Я не смог обработать этот запрос. Попробуй спросить иначе.";
     case "TIME_BUDGET_EXHAUSTED":
-    case "AbortError":
-      return "Не успела подготовить ответ. Попробуйте задать вопрос ещё раз, чуть короче.";
+      return "Не успел подготовить ответ. Спроси ещё раз.";
     default:
-      return "Не получилось получить ответ от нейросети. Попробуйте ещё раз чуть позже.";
+      return "Не получилось получить ответ от нейросети. Попробуй ещё раз чуть позже.";
   }
 }
 
@@ -314,6 +399,8 @@ export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
       ok: true,
+      version: "1.1.0",
+      search: Boolean(process.env.SERPER_API_KEY),
       service: "alice-gemini-serper",
       message: "Webhook is ready. Yandex Dialogs should send POST requests to /api."
     });
@@ -327,53 +414,93 @@ export default async function handler(req, res) {
   const startedAt = Date.now();
   const remainingMs = () => TOTAL_RESPONSE_BUDGET_MS - (Date.now() - startedAt);
   const body = req.body && typeof req.body === "object" ? req.body : {};
-  const text = String(body?.request?.command || body?.request?.original_utterance || "").trim();
-  const oldHistory = safeHistory(body?.state?.session?.history);
-
-  if (!text) {
-    return res.status(200).json(aliceResponse(
-      "Привет! Я могу ответить на вопрос или найти актуальную информацию. Что хочешь узнать?",
-      false,
-      oldHistory
-    ));
+  // Player events carry no speech, and Alice does not accept speech in reply.
+  if (String(body?.request?.type || "").startsWith("AudioPlayer.")) {
+    if (body.request.type === "AudioPlayer.PlaybackFailed") console.warn("Playback failed");
+    return res.status(200).json({ version: "1.0", response: { end_session: false }, session_state: body?.state?.session || {} });
   }
+  const text = String(body?.request?.command || body?.request?.original_utterance || "").trim();
+  const state = body?.state?.session || {};
+  const sessionId = String(body?.session?.session_id || "").slice(0, 100);
+  const oldHistory = recentSessions.get(sessionId) || safeHistory(state.history);
+  const hasPlayer = Boolean(body?.meta?.interfaces?.audio_player);
+  const send = result => res.status(200).json(result);
+  const answered = speech => {
+    const history = addTurn(oldHistory, text, speech);
+    remember(sessionId, history);
+    return aliceResponse(speech, false, history);
+  };
+
+  if (!text) return send(aliceResponse("Привет, я Чипсик! Что хочешь узнать?", false, oldHistory));
 
   const command = text.toLowerCase().replace(/ё/g,"е").replace(/[^а-яa-z0-9]+/gu," ").trim();
-  if (mediaExit(command)) {
-    const result = aliceResponse("Хорошо", true);
-    result.response.tts = "sil <[100]>";
-    console.info("Media exit");
-    return res.status(200).json(result);
+  if (/^(?:(?:алиса|чипсик|спасибо|все) )*(?:стоп|хватит|выход|выйди|выключись|закончи|закончить|пока|до свидания|замолчи)$/u.test(command)) {
+    const result = aliceResponse("Пока!", true);
+    if (hasPlayer) result.response.directives = { audio_player: { action: "Stop" } };
+    return send(result);
   }
-  const period = weatherIntent(command, body?.state?.session?.weather === true);
-  if (period) return res.status(200).json(await weatherReply(period, oldHistory, Math.min(2600, remainingMs()-300)));
+  if (/^(?:помощь|помоги|справка|что ты умеешь|что ты можешь)$/u.test(command)) return send(aliceResponse(HELP, false, oldHistory));
+
+  const media = mediaIntent(command, { hasPlayer, radio: state.radio });
+  if (media) {
+    console.info("Media", media.type);
+    if (media.type === "timer") return send(aliceResponse("Это умеет сама Алиса. Я выхожу, повтори ей просьбу.", true));
+    if (media.type === "exit") {
+      const result = aliceResponse("Хорошо", true);
+      result.response.tts = "sil <[100]>";
+      return send(result);
+    }
+    let playback = null;
+    try {
+      playback = media.type === "radio" ? radioPlayback(media.index) : await podcastPlayback(media.topic, Math.min(2800, remainingMs() - 300));
+    } catch {
+      console.warn("Podcast search unavailable");
+    }
+    if (!playback) return send(answered("Не нашёл такой подкаст. Назови другую тему."));
+    const result = answered(playback.speech);
+    result.response.directives = playback.directives;
+    result.response.should_listen = false;
+    if (media.type === "radio") result.session_state.radio = media.index;
+    return send(result);
+  }
+
+  const period = weatherIntent(command, state.weather === true);
+  if (period) {
+    const result = await weatherReply(period, oldHistory, Math.min(2600, remainingMs()-300));
+    const history = addTurn(oldHistory, text, result.response.tts || result.response.text);
+    remember(sessionId, history);
+    result.session_state.history = packHistory(history);
+    return send(result);
+  }
+
+  const topic = newsTopic(command);
+  if (topic !== null) {
+    let titles = [];
+    try { titles = await headlines(topic, Math.min(2500, remainingMs() - 300)); } catch { console.warn("News unavailable"); }
+    console.info("News", topic ? "topic" : "general", titles.length);
+    if (titles.length) return send(answered(titles.map(title => title.replace(/[.!?…]*$/, end => end || ".")).join(" ")));
+    return send(answered(topic ? "Свежих новостей на эту тему не нашёл." : "Не удалось получить новости. Попробуй чуть позже."));
+  }
 
   try {
     let searchContext = "";
-    if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
+    if (isSearchIntent(text)) {
       // Search has a very short budget because Alice expects a response within 4.5 seconds.
-      searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2600)));
+      searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2400)));
     }
 
     const answer = await askGemini(
       text,
       oldHistory,
       searchContext,
-      Math.max(0, Math.min(GEMINI_TIMEOUT_MS, remainingMs() - 600))
+      Math.max(0, remainingMs() - GEMINI_RESERVE_MS)
     );
 
-    const history = [
-      ...oldHistory,
-      { role: "user", text: text.slice(0, MAX_HISTORY_MESSAGE_CHARS) },
-      { role: "model", text: answer.slice(0, MAX_HISTORY_MESSAGE_CHARS) }
-    ].slice(-MAX_HISTORY_MESSAGES);
-
-    return res.status(200).json(aliceResponse(answer, false, history));
+    return send(answered(answer));
   } catch (error) {
-    const safeError = error?.message === "AbortError" ? "TIME_BUDGET_EXHAUSTED" : error;
     console.warn("Alice webhook returned a fallback response");
-    return res.status(200).json(aliceResponse(errorForUser(safeError), false, oldHistory));
+    return res.status(200).json(aliceResponse(errorForUser(error), false, oldHistory));
   }
 }
 
-export { aliceResponse, fitAliceText, isSearchIntent, safeHistory };
+export { aliceResponse, packHistory, fitAliceText, isSearchIntent, safeHistory };
