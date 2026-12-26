@@ -3,6 +3,9 @@ import { mediaIntent, podcastPlayback, radioPlayback } from "../lib/media.js";
 
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const FALLBACK_MODEL = "gemini-3.1-flash-lite";
+const OPENAI_MODEL = "gpt-6.1-terra";
+const OPENAI_FAST_MODEL = "gpt-6-luna";
+const OPENAI_HEDGE_DELAY_MS = 1400;
 const HEDGE_DELAY_MS = 900;
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
@@ -16,6 +19,7 @@ const GEMINI_RESERVE_MS = 100;
 const SYSTEM_PROMPT = [
   "Ты — Чипсик, дружелюбный голосовой помощник в навыке Яндекс Алисы. Говори о себе в мужском роде.",
   "Отвечай по-русски, сразу по делу: обычно одно-два коротких предложения, которые удобно слушать.",
+  "Говори живо и конкретно, как умный собеседник. Не заканчивай ответ дежурными фразами вроде «чем ещё помочь» и не упоминай дату без повода.",
   "Историю или сказку рассказывай не длиннее пяти предложений.",
   "Не используй Markdown, списки, ссылки и длинные вступления.",
   "Учитывай предыдущие реплики: короткий вопрос может быть уточнением.",
@@ -272,19 +276,14 @@ function geminiFailure(data) {
 }
 
 // Reads the SSE stream; when time runs out, returns whatever text has already arrived.
-async function readGeminiStream(response, signal, result) {
+async function readStream(response, signal, result, onEvent) {
   const decoder = new TextDecoder();
   let buffer = "";
   const consume = line => {
     if (!line.startsWith("data:")) return;
     let data;
     try { data = JSON.parse(line.slice(5)); } catch { return; }
-    const candidate = data?.candidates?.[0];
-    for (const part of candidate?.content?.parts || []) {
-      if (typeof part.text === "string" && !part.thought) result.text += part.text;
-    }
-    if (candidate?.finishReason) result.finishReason = candidate.finishReason;
-    if (data?.promptFeedback?.blockReason) result.blockReason = data.promptFeedback.blockReason;
+    onEvent(data);
   };
   try {
     for await (const chunk of response.body) {
@@ -300,30 +299,44 @@ async function readGeminiStream(response, signal, result) {
   }
 }
 
+function readGeminiStream(response, signal, result) {
+  return readStream(response, signal, result, data => {
+    const candidate = data?.candidates?.[0];
+    for (const part of candidate?.content?.parts || []) {
+      if (typeof part.text === "string" && !part.thought) result.text += part.text;
+    }
+    if (candidate?.finishReason) result.finishReason = candidate.finishReason;
+    if (data?.promptFeedback?.blockReason) result.blockReason = data.promptFeedback.blockReason;
+  });
+}
+
 // Keeps only finished sentences of an interrupted answer.
 function completeSentences(text) {
   const end = Math.max(...[".", "!", "?", "…"].map(mark => text.lastIndexOf(mark)));
   return end > 0 ? text.slice(0, end + 1).trim() : "";
 }
 
-async function askGemini(text, history, searchContext, timeoutMs) {
+// Safe status for the health check: never contains keys, questions or provider text.
+let lastModel = "none";
+let lastOpenAI = "none";
+
+async function askModel(text, history, searchContext, timeoutMs) {
   const key = process.env.GEMINI_API_KEY?.trim();
-  if (!key) throw new Error("MISSING_GEMINI_KEY");
+  const openaiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!key && !openaiKey) throw new Error("MISSING_GEMINI_KEY");
   if (timeoutMs < 250) throw new Error("TIME_BUDGET_EXHAUSTED");
 
   const model = String(process.env.GEMINI_MODEL || DEFAULT_MODEL).trim();
   const fallback = String(process.env.GEMINI_FALLBACK_MODEL || FALLBACK_MODEL).trim();
   if (![model, fallback].every(name => /^[A-Za-z0-9._-]+$/.test(name))) throw new Error("INVALID_MODEL_NAME");
 
-  const contents = safeHistory(history).map(item => ({
-    role: item.role,
-    parts: [{ text: item.text }]
-  }));
 
   const prompt = searchContext
     ? `${text}\n\nРезультаты поиска в интернете:\n${searchContext}\nИспользуй их только там, где они относятся к вопросу.`
     : text;
-  contents.push({ role: "user", parts: [{ text: prompt }] });
+  const messages = [...safeHistory(history), { role: "user", text: prompt }];
+  const contents = messages.map(item => ({ role: item.role, parts: [{ text: item.text }] }));
+  const instructions = SYSTEM_PROMPT + " Сейчас " + clock.format(Date.now()) + ", Калининградская область.";
 
   const request = {
     method: "POST",
@@ -332,7 +345,7 @@ async function askGemini(text, history, searchContext, timeoutMs) {
       "x-goog-api-key": key
     },
     body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT + " Сейчас " + clock.format(Date.now()) + ", Калининградская область." }] },
+      systemInstruction: { parts: [{ text: instructions }] },
       contents,
       generationConfig: {
         temperature: 0.5,
@@ -340,7 +353,51 @@ async function askGemini(text, history, searchContext, timeoutMs) {
       }
     })
   };
-  return raceGemini([model, fallback, model], request, timeoutMs);
+  const gemini = name => ({ name, delay: HEDGE_DELAY_MS, run: (signal, result) => geminiAttempt(name, request, signal, result) });
+  if (!openaiKey) return raceModels([gemini(model), gemini(fallback), gemini(model)], timeoutMs);
+
+  const input = messages.map(item => ({ role: item.role === "model" ? "assistant" : "user", content: item.text }));
+  const openai = (name, delay) => ({ name, delay, run: (signal, result) => openaiAttempt(name, openaiKey, instructions, input, signal, result) });
+  const attempts = [
+    openai(String(process.env.OPENAI_MODEL || OPENAI_MODEL).trim(), OPENAI_HEDGE_DELAY_MS),
+    openai(OPENAI_FAST_MODEL, HEDGE_DELAY_MS)
+  ];
+  if (key) attempts.push(gemini(model));
+  return raceModels(attempts, timeoutMs);
+}
+
+async function openaiAttempt(model, key, instructions, input, signal, result) {
+  const response = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
+    body: JSON.stringify({
+      model, instructions, input, stream: true, store: false,
+      reasoning: { effort: "none" }, max_output_tokens: 300
+    }),
+    signal
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    const known = ["insufficient_quota", "rate_limit_exceeded", "invalid_api_key", "model_not_found", "unsupported_country_region_territory"];
+    lastOpenAI = "http_" + response.status + (known.includes(data?.error?.code) ? "_" + data.error.code : "");
+    console.warn("OpenAI failure", lastOpenAI);
+    throw new Error("OPENAI_FAILED");
+  }
+  let failed = false;
+  await readStream(response, signal, result, data => {
+    if (data?.type === "response.output_text.delta" && typeof data.delta === "string") result.text += data.delta;
+    if (data?.type === "response.incomplete") result.finishReason = "MAX_TOKENS";
+    if (data?.type === "response.failed" || data?.type === "error") failed = true;
+  });
+  if (result.timedOut) throw new Error("TIME_BUDGET_EXHAUSTED");
+  const answer = (result.finishReason === "MAX_TOKENS" ? completeSentences(result.text) : result.text).trim();
+  if (failed || !answer) {
+    result.text = "";
+    lastOpenAI = failed ? "stream_failed" : "empty";
+    throw new Error("OPENAI_FAILED");
+  }
+  lastOpenAI = "ok";
+  return answer;
 }
 
 async function geminiAttempt(model, request, signal, result) {
@@ -356,9 +413,9 @@ async function geminiAttempt(model, request, signal, result) {
   return answer;
 }
 
-// Some Gemini requests stall while others finish in half a second, so a silent
+// Some model requests stall while others finish in half a second, so a silent
 // attempt is backed up by another one. The first finished answer wins.
-function raceGemini(models, request, timeoutMs) {
+function raceModels(attempts, timeoutMs) {
   const startedAt = Date.now();
   const controller = new AbortController();
   const results = [];
@@ -369,32 +426,39 @@ function raceGemini(models, request, timeoutMs) {
       settled = true;
       clearTimeout(hedge);
       clearTimeout(deadline);
-      if (error) console.warn("Gemini gave no answer; attempts", results.length, Date.now() - startedAt);
-      else console.info("Gemini answer received", kind, Date.now() - startedAt);
+      if (error) console.warn("No model answered; attempts", results.length, Date.now() - startedAt);
+      else console.info("Model answer received", kind, Date.now() - startedAt);
       if (error) reject(error); else resolve(answer);
       controller.abort();
     };
     const deadline = setTimeout(() => {
-      const partial = results.map(result => completeSentences(result.text)).sort((a, b) => b.length - a.length)[0];
-      if (partial) finish(null, partial, "partial");
+      const partials = results.map(result => completeSentences(result.text));
+      const best = partials.reduce((top, text, i) => text.length > partials[top].length ? i : top, 0);
+      if (partials[best]) {
+        lastModel = attempts[best].name + " partial";
+        finish(null, partials[best], "partial");
+      }
       else finish(new Error("TIME_BUDGET_EXHAUSTED"));
     }, timeoutMs);
     const launch = () => {
       clearTimeout(hedge);
       const index = results.length;
-      if (settled || index >= models.length) return;
+      if (settled || index >= attempts.length) return;
       const result = { text: "", finishReason: "", blockReason: "", timedOut: false };
       results.push(result);
-      hedge = setTimeout(launch, HEDGE_DELAY_MS);
-      geminiAttempt(models[index], request, controller.signal, result).then(
-        answer => finish(null, answer, "attempt " + (index + 1)),
+      hedge = setTimeout(launch, attempts[index].delay);
+      attempts[index].run(controller.signal, result).then(
+        answer => {
+          if (!settled) lastModel = attempts[index].name;
+          finish(null, answer, "attempt " + (index + 1));
+        },
         error => {
           if (settled) return;
           firstError ??= error;
           failed += 1;
           if (["GEMINI_KEY_REJECTED", "GEMINI_BLOCKED"].includes(error?.message)) finish(error);
-          else if (results.length < models.length) launch();
-          else if (failed === models.length) finish(firstError);
+          else if (results.length < attempts.length) launch();
+          else if (failed === attempts.length) finish(firstError);
         }
       );
     };
@@ -436,9 +500,12 @@ export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
       ok: true,
-      version: "1.1.3",
+      version: "1.2.0",
       search: Boolean(process.env.SERPER_API_KEY?.trim()),
       lastSearch,
+      openai: Boolean(process.env.OPENAI_API_KEY?.trim()),
+      lastModel,
+      lastOpenAI,
       service: "alice-gemini-serper",
       message: "Webhook is ready. Yandex Dialogs should send POST requests to /api."
     });
@@ -534,7 +601,7 @@ export default async function handler(req, res) {
       searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - GEMINI_AFTER_SEARCH_MS)));
     }
 
-    const answer = await askGemini(
+    const answer = await askModel(
       text,
       oldHistory,
       searchContext || (needsSearch ? "Ничего не найдено. Прямо скажи, что свежих данных сейчас нет, и не выдавай старые сведения за текущие." : ""),

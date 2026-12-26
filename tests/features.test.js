@@ -165,3 +165,54 @@ test("after a timeout the question can be repeated by saying ещё раз", asy
   assert.equal(second.response.text, "Готово.");
   assert.equal(second.session_state.pending, undefined);
 });
+
+const oai = (...events) => new Response(events.map(e => "event: " + e.type + "\ndata: " + JSON.stringify(e) + "\n\n").join(""));
+const delta = text => ({ type: "response.output_text.delta", delta: text });
+const withOpenAI = t => {
+  process.env.OPENAI_API_KEY = " oai-secret\n";
+  t.after(() => { delete process.env.OPENAI_API_KEY; });
+  for (const fn of ["info", "warn"]) t.mock.method(console, fn, () => {});
+};
+const healthCheck = () => handler({ method: "GET" }, { status() { return this; }, json: x => x });
+
+test("ChatGPT answers first and receives the conversation", async t => {
+  withOpenAI(t);
+  const seen = [];
+  t.mock.method(global, "fetch", async (url, o) => {
+    seen.push([new URL(url).hostname, JSON.parse(o.body), o.headers.Authorization]);
+    return oai({ type: "response.created" }, delta("При"), delta("вет."), { type: "response.completed" });
+  });
+  const r = await call("а где он родился", { state: { history: [{ role: "user", text: "кто такой гагарин" }, { role: "model", text: "Космонавт." }] } });
+  assert.equal(r.response.text, "Привет.");
+  assert.equal(seen.length, 1);
+  const [host, body, auth] = seen[0];
+  assert.equal(host, "api.openai.com");
+  assert.equal(auth, "Bearer oai-secret");
+  assert.equal(body.store, false);
+  assert.deepEqual(body.input.map(m => m.role), ["user", "assistant", "user"]);
+  const health = await healthCheck();
+  assert.equal(health.lastOpenAI, "ok");
+  assert.ok(!JSON.stringify(health).includes("secret"));
+});
+
+test("Gemini takes over at once when OpenAI has no quota or fails mid-stream", async t => {
+  withOpenAI(t);
+  for (const bad of [() => Response.json({ error: { code: "insufficient_quota" } }, { status: 429 }), () => oai(delta("Обрыв."), { type: "response.failed" })]) {
+    const mock = t.mock.method(global, "fetch", async url => url.includes("openai") ? bad() : sse("Ответ Gemini."));
+    const start = Date.now();
+    assert.equal((await call("вопрос")).response.text, "Ответ Gemini.");
+    assert.ok(Date.now() - start < 500);
+    mock.mock.restore();
+  }
+});
+
+test("a stalled ChatGPT request is backed up by the fast model", async t => {
+  withOpenAI(t);
+  const models = [];
+  t.mock.method(global, "fetch", (url, o) => {
+    models.push(JSON.parse(o.body).model);
+    return models.length > 1 ? Promise.resolve(oai(delta("Быстро."))) : new Promise((_, no) => o.signal.addEventListener("abort", () => no(o.signal.reason)));
+  });
+  assert.equal((await call("вопрос")).response.text, "Быстро.");
+  assert.deepEqual(models, ["gpt-6.1-terra", "gpt-6-luna"]);
+});
