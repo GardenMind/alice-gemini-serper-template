@@ -110,6 +110,34 @@ async function searchWeb(query, timeoutMs) {
   }
 }
 
+// Never log provider text, field values, request contents or credentials.
+function geminiFailure(data) {
+  const err = data?.error;
+  const message = typeof err?.message === "string" ? err.message : "";
+  const details = Array.isArray(err?.details) ? err.details : [];
+  const reasons = ["API_KEY_EXPIRED", "API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED",
+    "API_KEY_IP_ADDRESS_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED", "SERVICE_DISABLED",
+    "CONSUMER_INVALID", "BILLING_DISABLED", "API_KEY_REVOKED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"];
+  const status = ["INVALID_ARGUMENT", "FAILED_PRECONDITION", "PERMISSION_DENIED",
+    "UNAUTHENTICATED", "NOT_FOUND", "RESOURCE_EXHAUSTED", "UNAVAILABLE"].find(x => x === err?.status) || "UNKNOWN";
+  const patterns = [
+    [/key (?:has )?expired/i, "KEY_EXPIRED"],
+    [/key.{0,60}(?:leaked|revoked|blocked)/i, "KEY_BLOCKED"],
+    [/API key not valid|invalid API key/i, "KEY_INVALID"],
+    [/user location|unsupported region|not supported in your country/i, "LOCATION"],
+    [/free tier|billing/i, "PLAN"],
+    [/temperature/i, "TEMPERATURE"],
+    [/system.?instruction/i, "SYSTEM_INSTRUCTION"],
+    [/max.?output.?tokens/i, "OUTPUT_LIMIT"],
+    [/contents\[|invalid json payload/i, "PAYLOAD"],
+    [/model.{0,90}(?:not found|not supported|deprecated)/i, "MODEL"]
+  ];
+  const category = patterns.find(([pattern]) => pattern.test(message))?.[1]
+    || reasons.find(code => details.some(d => d?.reason === code))
+    || (details.some(d => Array.isArray(d?.fieldViolations)) ? "FIELD_VIOLATION" : "UNKNOWN");
+  return { status, category };
+}
+
 async function askGemini(text, history, searchContext, timeoutMs) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw new Error("MISSING_GEMINI_KEY");
@@ -150,7 +178,8 @@ async function askGemini(text, history, searchContext, timeoutMs) {
 
   if (!response.ok) {
     const status = Number(response.status);
-    console.error("Gemini request failed with HTTP", status);
+    const failure = geminiFailure(data);
+    console.error("Gemini failure", status, failure.status, failure.category);
     if (status === 401 || status === 403) throw new Error("GEMINI_KEY_REJECTED");
     if (status === 429) throw new Error("GEMINI_QUOTA");
     throw new Error("GEMINI_REQUEST_FAILED");
@@ -169,6 +198,7 @@ async function askGemini(text, history, searchContext, timeoutMs) {
   if (candidate?.finishReason === "MAX_TOKENS") {
     console.warn("Gemini reached the output token limit.");
   }
+  console.info("Gemini answer received");
   return answer;
 }
 
@@ -241,7 +271,7 @@ export default async function handler(req, res) {
     return res.status(200).json(aliceResponse(answer, false, history));
   } catch (error) {
     const safeError = error?.message === "AbortError" ? "TIME_BUDGET_EXHAUSTED" : error;
-    console.warn("Alice webhook returned a fallback response:", safeError?.message || "unknown error");
+    console.warn("Alice webhook returned a fallback response");
     return res.status(200).json(aliceResponse(errorForUser(safeError), false, oldHistory));
   }
 }
