@@ -88,3 +88,28 @@ test("playback, stop, player events, exit words and help", async t => {
   assert.equal(timer.response.end_session, true);
   assert.match(timer.response.text, /Алиса/);
 });
+
+test("a stalled Gemini attempt is backed up by the other model", async t => {
+  t.mock.method(console, "info", () => {});
+  const models = [];
+  t.mock.method(global, "fetch", (url, { signal }) => {
+    models.push(url.match(/models\/([^:]+)/)[1]);
+    if (models.length === 2) return Promise.resolve(sse("Пятьдесят шесть."));
+    return new Promise((_, no) => signal.addEventListener("abort", () => no(signal.reason)));
+  });
+  const start = Date.now();
+  assert.equal((await call("сколько будет семь на восемь")).response.text, "Пятьдесят шесть.");
+  assert.ok(Date.now() - start < 1500);
+  assert.equal(new Set(models).size, 2);
+});
+
+test("a failed backup does not cancel a slow first attempt", async t => {
+  for (const fn of ["info", "error"]) t.mock.method(console, fn, () => {});
+  let calls = 0;
+  t.mock.method(global, "fetch", async () => {
+    if (++calls > 1) return new Response("{}", { status: 404 });
+    await new Promise(done => setTimeout(done, 1300));
+    return sse("Первый.");
+  });
+  assert.equal((await call("вопрос")).response.text, "Первый.");
+});
