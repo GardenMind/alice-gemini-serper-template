@@ -139,7 +139,7 @@ function geminiFailure(data) {
 }
 
 async function askGemini(text, history, searchContext, timeoutMs) {
-  const key = process.env.GEMINI_API_KEY;
+  const key = process.env.GEMINI_API_KEY?.trim();
   if (!key) throw new Error("MISSING_GEMINI_KEY");
   if (timeoutMs < 250) throw new Error("TIME_BUDGET_EXHAUSTED");
 
@@ -179,7 +179,11 @@ async function askGemini(text, history, searchContext, timeoutMs) {
   if (!response.ok) {
     const status = Number(response.status);
     const failure = geminiFailure(data);
-    console.error("Gemini failure", status, failure.status, failure.category);
+    const region = ["iad1", "arn1", "cdg1", "fra1"].find(id => id === process.env.VERCEL_REGION) || "other";
+    console.error("Gemini failure", status, failure.status, failure.category, region);
+    if (["KEY_INVALID", "KEY_EXPIRED", "KEY_BLOCKED", "API_KEY_INVALID", "API_KEY_EXPIRED", "API_KEY_REVOKED"].includes(failure.category)) {
+      throw new Error("GEMINI_KEY_REJECTED");
+    }
     if (status === 401 || status === 403) throw new Error("GEMINI_KEY_REJECTED");
     if (status === 429) throw new Error("GEMINI_QUOTA");
     throw new Error("GEMINI_REQUEST_FAILED");
