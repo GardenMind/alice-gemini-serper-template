@@ -113,3 +113,29 @@ test("a failed backup does not cancel a slow first attempt", async t => {
   });
   assert.equal((await call("вопрос")).response.text, "Первый.");
 });
+
+test("Serper key is trimmed, slow search is used, status is reported safely", async t => {
+  for (const fn of ["info", "warn"]) t.mock.method(console, fn, () => {});
+  const old = process.env.SERPER_API_KEY;
+  process.env.SERPER_API_KEY = " secret-key\n";
+  t.after(() => { process.env.SERPER_API_KEY = old; });
+  let sent, key, status = 200;
+  t.mock.method(global, "fetch", async (url, o) => {
+    if (url.includes("serper")) {
+      key = o.headers["X-API-KEY"];
+      await new Promise(done => setTimeout(done, 1300));
+      return Response.json({ organic: [{ title: "Курс", snippet: "81,90" }] }, { status });
+    }
+    if (url.includes("news.google")) return new Response("");
+    sent = JSON.parse(o.body).contents.at(-1).parts[0].text; return sse("Ответ.");
+  });
+  const health = () => handler({ method: "GET" }, { status() { return this; }, json: x => x });
+  await call("какой сейчас курс доллара");
+  assert.equal(key, "secret-key");
+  assert.match(sent, /81,90/);
+  assert.equal((await health()).lastSearch, "ok");
+  status = 403;
+  await call("какой сейчас курс доллара");
+  assert.match(sent, /свежих данных сейчас нет/);
+  assert.equal((await health()).lastSearch, "http_403");
+});

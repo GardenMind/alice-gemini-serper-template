@@ -9,7 +9,8 @@ const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_STATE_BYTES = 900; // Alice accepts at most 1 KB of session_state.
 const MAX_ALICE_TEXT = 1024;
 const TOTAL_RESPONSE_BUDGET_MS = 3900;
-const SERPER_TIMEOUT_MS = 1100;
+const SERPER_TIMEOUT_MS = 1800;
+const GEMINI_AFTER_SEARCH_MS = 2000;
 const GEMINI_RESERVE_MS = 100;
 
 const SYSTEM_PROMPT = [
@@ -185,6 +186,9 @@ async function fetchJson(url, options, timeoutMs) {
   }
 }
 
+// Safe status of the latest search for the health check: never contains the key or the query.
+let lastSearch = "none";
+
 async function searchWeb(query, timeoutMs) {
   const news = searchNews(query, timeoutMs, 4).catch(() => []);
   const web = await searchSerper(query, timeoutMs);
@@ -195,8 +199,9 @@ async function searchWeb(query, timeoutMs) {
 }
 
 async function searchSerper(query, timeoutMs) {
-  const key = process.env.SERPER_API_KEY;
-  if (!key || timeoutMs < 150) return "";
+  const key = process.env.SERPER_API_KEY?.trim();
+  if (!key) { lastSearch = "no_key"; return ""; }
+  if (timeoutMs < 150) return "";
 
   try {
     const { response, data } = await fetchJson(
@@ -213,6 +218,7 @@ async function searchSerper(query, timeoutMs) {
     );
 
     if (!response.ok) {
+      lastSearch = "http_" + response.status;
       console.warn("Serper request failed with HTTP", response.status);
       return "";
     }
@@ -228,9 +234,11 @@ async function searchSerper(query, timeoutMs) {
 
     const answerBox = data.answerBox?.answer || data.answerBox?.snippet;
     if (answerBox) items.unshift(`Краткий ответ поисковика: ${String(answerBox).slice(0, 350)}`);
-    return items.length ? items.join("\n") : "";
+    lastSearch = items.length ? "ok" : "empty";
+    return items.join("\n");
   } catch (error) {
-    console.warn("Serper request did not finish in time; continuing without search.");
+    lastSearch = error?.name === "AbortError" ? "timeout" : "network_or_key_format";
+    console.warn("Serper request failed:", lastSearch);
     return "";
   }
 }
@@ -428,8 +436,9 @@ export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
       ok: true,
-      version: "1.1.1",
-      search: Boolean(process.env.SERPER_API_KEY),
+      version: "1.1.2",
+      search: Boolean(process.env.SERPER_API_KEY?.trim()),
+      lastSearch,
       service: "alice-gemini-serper",
       message: "Webhook is ready. Yandex Dialogs should send POST requests to /api."
     });
@@ -513,15 +522,16 @@ export default async function handler(req, res) {
 
   try {
     let searchContext = "";
-    if (isSearchIntent(text)) {
+    const needsSearch = isSearchIntent(text);
+    if (needsSearch) {
       // Search has a very short budget because Alice expects a response within 4.5 seconds.
-      searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2400)));
+      searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - GEMINI_AFTER_SEARCH_MS)));
     }
 
     const answer = await askGemini(
       text,
       oldHistory,
-      searchContext,
+      searchContext || (needsSearch ? "Ничего не найдено. Прямо скажи, что свежих данных сейчас нет, и не выдавай старые сведения за текущие." : ""),
       Math.max(0, remainingMs() - GEMINI_RESERVE_MS)
     );
 
